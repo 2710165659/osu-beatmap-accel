@@ -6,14 +6,17 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using osu.Framework.Graphics.Sprites;
 using osu.Framework.Logging;
 using osu.Game.Beatmaps;
 using osu.Game.Database;
 using osu.Game.Extensions;
 using osu.Game.Online.API;
 using osu.Game.Online.API.Requests.Responses;
+using osu.Game.Overlays;
 using osu.Game.Overlays.Notifications;
 using osu.Game.Rulesets.BeatmapAccel.Compatibility;
+using osu.Game.Screens.Select;
 
 namespace osu.Game.Rulesets.BeatmapAccel.Features.Download;
 
@@ -31,15 +34,15 @@ public partial class BeatmapAccelBeatmapModelDownloader
 
     private readonly List<PreferredIpDownloadBeatmapSetRequest> currentDownloads = new();
 
-    private readonly IModelImporter<BeatmapSetInfo> beatmapImporter;
-    private readonly BeatmapManager? beatmapManager;
+    private readonly BeatmapManager beatmapManager;
     private readonly IAPIProvider api;
+    private readonly IDialogOverlay? dialogOverlay;
 
-    public BeatmapAccelBeatmapModelDownloader(IModelImporter<BeatmapSetInfo> beatmapImporter, IAPIProvider api)
+    public BeatmapAccelBeatmapModelDownloader(BeatmapManager beatmapManager, IAPIProvider api, IDialogOverlay? dialogOverlay = null)
     {
-        this.beatmapImporter = beatmapImporter;
-        beatmapManager = beatmapImporter as BeatmapManager;
+        this.beatmapManager = beatmapManager;
         this.api = api;
+        this.dialogOverlay = dialogOverlay;
     }
 
     public void SetPostNotification(Action<Notification>? postNotification)
@@ -51,13 +54,38 @@ public partial class BeatmapAccelBeatmapModelDownloader
             return currentDownloads.Find(request => request.Model.OnlineID == model.OnlineID);
     }
 
-    public bool Download(IBeatmapSetInfo model, bool minimiseDownloadSize = false)
-        => startDownload(model, minimiseDownloadSize, null);
+    public bool Download(IBeatmapSetInfo model, bool minimiseDownloadSize = false, bool isAutomaticDownload = false)
+    {
+        BeatmapSetInfo? localModel = model as BeatmapSetInfo
+                                     ?? beatmapManager.QueryBeatmapSet(set => set.OnlineID == model.OnlineID)?.PerformRead(set => set.Detach());
+
+        if (localModel?.Status != BeatmapOnlineStatus.LocallyModified)
+            return StartDownload(model, minimiseDownloadSize);
+
+        if (isAutomaticDownload)
+        {
+            PostNotification?.Invoke(new SimpleNotification
+            {
+                Text = "Automatic beatmap download was aborted because of local changes. Please check and start a manual download.",
+                Icon = FontAwesome.Solid.ExclamationTriangle,
+            });
+        }
+        else
+        {
+            dialogOverlay?.Push(new UpdateLocalConfirmationDialog(() => DownloadAsUpdate(localModel, minimiseDownloadSize)));
+        }
+
+        return false;
+    }
 
     public bool DownloadAsUpdate(BeatmapSetInfo originalModel, bool minimiseDownloadSize = false)
-        => startDownload(originalModel, minimiseDownloadSize, originalModel);
+        => StartDownload(originalModel, minimiseDownloadSize, originalModel);
 
-    private bool startDownload(IBeatmapSetInfo model, bool minimiseDownloadSize, BeatmapSetInfo? originalModel)
+    // Native requests reaching DownloadBegan have already passed the game's local-edit check.
+    internal bool StartDownload(IBeatmapSetInfo model, bool minimiseDownloadSize)
+        => StartDownload(model, minimiseDownloadSize, null);
+
+    private bool StartDownload(IBeatmapSetInfo model, bool minimiseDownloadSize, BeatmapSetInfo? originalModel)
     {
         if (GetExistingDownload(model) != null)
             return false;
@@ -88,12 +116,12 @@ public partial class BeatmapAccelBeatmapModelDownloader
                 {
                     if (originalModel != null)
                     {
-                        importSuccessful = await beatmapImporter.ImportAsUpdate(notification, new ImportTask(filename), originalModel).ConfigureAwait(false) != null;
+                        importSuccessful = await beatmapManager.ImportAsUpdate(notification, new ImportTask(filename), originalModel).ConfigureAwait(false) != null;
                         await waitForLocalAvailability(request.Model.OnlineID, onlineBeatmapIds, request.CancellationToken).ConfigureAwait(false);
                     }
                     else
                     {
-                        var imported = (await beatmapImporter.Import(notification, new[] { new ImportTask(filename) }).ConfigureAwait(false)).ToList();
+                        var imported = (await beatmapManager.Import(notification, new[] { new ImportTask(filename) }).ConfigureAwait(false)).ToList();
                         importSuccessful = imported.Any();
 
                         if (importSuccessful)
@@ -168,7 +196,7 @@ public partial class BeatmapAccelBeatmapModelDownloader
 
     private async Task waitForLocalAvailability(int beatmapSetId, IReadOnlyList<int> onlineBeatmapIds, CancellationToken cancellationToken)
     {
-        if (beatmapManager == null || onlineBeatmapIds.Count == 0)
+        if (onlineBeatmapIds.Count == 0)
             return;
 
         bool isAvailableLocally()

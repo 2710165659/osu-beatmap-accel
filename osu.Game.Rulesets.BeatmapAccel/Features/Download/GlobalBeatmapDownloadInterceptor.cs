@@ -23,7 +23,6 @@ using osu.Game.Online.API;
 using osu.Game.Online.API.Requests;
 using osu.Game.Online.API.Requests.Responses;
 using osu.Game.Online.Multiplayer;
-using osu.Game.Online.Rooms;
 using osu.Game.Overlays;
 using osu.Game.Overlays.BeatmapSet.Buttons;
 using osu.Game.Overlays.Notifications;
@@ -31,7 +30,6 @@ using osu.Game.Overlays.Settings;
 using osu.Game.Rulesets.BeatmapAccel.Compatibility;
 using osu.Game.Rulesets.BeatmapAccel.Configuration;
 using osu.Game.Rulesets.BeatmapAccel.Features.Injection;
-using osu.Game.Screens.OnlinePlay.DailyChallenge;
 using osu.Game.Screens.OnlinePlay.Matchmaking.Match;
 using osu.Game.Screens.OnlinePlay.Multiplayer.Match;
 using osu.Game.Screens.Play;
@@ -66,6 +64,9 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
     private INotificationOverlay? notifications { get; set; }
 
     [Resolved(canBeNull: true)]
+    private IDialogOverlay? dialogOverlay { get; set; }
+
+    [Resolved(canBeNull: true)]
     private OsuConfigManager? osuConfig { get; set; }
 
     [Resolved(canBeNull: true)]
@@ -94,7 +95,7 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
             return;
         }
 
-        BeatmapAccelDownloadRuntime.EnsureInitialized(beatmapManager, apiProvider, notifications == null ? null : new Action<Notification>(notifications.Post));
+        BeatmapAccelDownloadRuntime.EnsureInitialized(beatmapManager, apiProvider, notifications == null ? null : new Action<Notification>(notifications.Post), dialogOverlay);
         CloudflareSpeedTestManager.NotificationPoster = notifications == null ? null : new Action<Notification>(notifications.Post);
 
         if (originalDownloader != null)
@@ -140,6 +141,9 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
         => interceptAllDownloads?.Value == true
            && (ignoreProxy?.Value == true || !BeatmapAccelCompatibility.Current.HasSystemProxy);
 
+    private bool preferNoVideo
+        => originalDownloader?.PreferNoVideo.Value ?? osuConfig?.Get<bool>(OsuSetting.PreferNoVideo) ?? false;
+
     private void hookOriginalDownloaderNotifications()
     {
         if (originalDownloader == null)
@@ -165,7 +169,7 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
 
     private void filterOriginalDownloaderNotification(Notification notification)
     {
-        if (shouldIntercept)
+        if (shouldIntercept && notification is ProgressNotification)
             return;
 
         originalDownloaderNotificationTarget?.Invoke(notification);
@@ -304,10 +308,6 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
                     handleSoloSpectatorAutomaticDownload(soloSpectatorScreen);
                 break;
 
-            case DailyChallengeIntro dailyChallengeIntro:
-                handleDailyChallengeAutomaticDownload(dailyChallengeIntro);
-                break;
-
             case ScreenMatchmaking matchmakingScreen:
                 disableDownloaderMember(matchmakingScreen, "beatmapDownloader");
                 if (!ensureMatchmakingAutomaticDownloadBridge(matchmakingScreen))
@@ -318,11 +318,6 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
                 disableDownloaderMember(multiplayerSpectateButton, "beatmapDownloader");
                 if (!ensureMultiplayerSpectateAutomaticDownloadBridge(multiplayerSpectateButton))
                     handleMultiplayerSpectateAutomaticDownload(multiplayerSpectateButton);
-                break;
-
-            case MissingBeatmapNotification missingBeatmapNotification:
-                disableDownloaderMember(missingBeatmapNotification, "beatmapDownloader");
-                handleMissingBeatmapNotification(missingBeatmapNotification);
                 break;
 
             case PanelUpdateBeatmapButton panelUpdateBeatmapButton:
@@ -369,10 +364,6 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
                 removeAutomaticDownloadState(soloSpectatorScreen);
                 break;
 
-            case DailyChallengeIntro dailyChallengeIntro:
-                removeAutomaticDownloadState(dailyChallengeIntro);
-                break;
-
             case ScreenMatchmaking matchmakingScreen:
                 restoreMemberPatch(matchmakingScreen);
                 removeAutomaticDownloadState(matchmakingScreen);
@@ -381,11 +372,6 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
             case MultiplayerSpectateButton multiplayerSpectateButton:
                 restoreMemberPatch(multiplayerSpectateButton);
                 removeAutomaticDownloadState(multiplayerSpectateButton);
-                break;
-
-            case MissingBeatmapNotification missingBeatmapNotification:
-                restoreMemberPatch(missingBeatmapNotification);
-                removeAutomaticDownloadState(missingBeatmapNotification);
                 break;
 
             case PanelUpdateBeatmapButton panelUpdateBeatmapButton:
@@ -430,9 +416,8 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
         UiDownloadButton? button = getFieldValue<UiDownloadButton>(beatmapDownloadButton, "button");
         BeatmapDownloadTracker? tracker = getFieldValue<BeatmapDownloadTracker>(beatmapDownloadButton, "DownloadTracker");
         IBeatmapSetInfo? beatmapSet = getFieldValue<IBeatmapSetInfo>(beatmapDownloadButton, "beatmapSet");
-        Bindable<bool>? noVideoSetting = getFieldValue<Bindable<bool>>(beatmapDownloadButton, "noVideoSetting");
 
-        if (button == null || tracker == null || beatmapSet == null || noVideoSetting == null)
+        if (button == null || tracker == null || beatmapSet == null)
             return;
 
         if (!actionPatches.ContainsKey(button))
@@ -442,7 +427,7 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
         {
             if (tracker.State.Value == DownloadState.NotDownloaded)
             {
-                BeatmapAccelDownloadRuntime.Downloader?.Download(beatmapSet, noVideoSetting.Value);
+                BeatmapAccelDownloadRuntime.Downloader?.Download(beatmapSet, preferNoVideo);
                 return;
             }
 
@@ -453,9 +438,8 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
     private void patchCardDownloadButton(DownloadButton downloadButton)
     {
         APIBeatmapSet? beatmapSet = getFieldValue<APIBeatmapSet>(downloadButton, "beatmapSet");
-        Bindable<bool>? preferNoVideo = getFieldValue<Bindable<bool>>(downloadButton, "preferNoVideo");
 
-        if (beatmapSet == null || preferNoVideo == null)
+        if (beatmapSet == null)
             return;
 
         if (!actionPatches.ContainsKey(downloadButton))
@@ -466,7 +450,7 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
             if (downloadButton.State.Value != DownloadState.NotDownloaded || beatmapSet.Availability.DownloadDisabled)
                 return;
 
-            BeatmapAccelDownloadRuntime.Downloader?.Download(beatmapSet, preferNoVideo.Value);
+            BeatmapAccelDownloadRuntime.Downloader?.Download(beatmapSet, preferNoVideo);
         };
     }
 
@@ -486,10 +470,7 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
                 {
                     case DownloadState.NotDownloaded:
                         if (!beatmapCard.BeatmapSet.Availability.DownloadDisabled)
-                        {
-                            bool preferNoVideo = getFieldValue<Bindable<bool>>(beatmapCard, "preferNoVideo")?.Value == true;
                             BeatmapAccelDownloadRuntime.Downloader?.Download(beatmapCard.BeatmapSet, preferNoVideo);
-                        }
 
                         break;
 
@@ -512,8 +493,7 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
 
         panelUpdateBeatmapButton.Action = () =>
         {
-            BeatmapSetInfo? beatmapSet = getFieldValue<BeatmapSetInfo>(panelUpdateBeatmapButton, "beatmapSet");
-            Bindable<bool>? preferNoVideo = getFieldValue<Bindable<bool>>(panelUpdateBeatmapButton, "preferNoVideo");
+            BeatmapSetInfo? beatmapSet = panelUpdateBeatmapButton.BeatmapSet;
             IAPIProvider? api = getMemberValue<IAPIProvider>(panelUpdateBeatmapButton, "api");
             LoginOverlay? loginOverlay = getMemberValue<LoginOverlay>(panelUpdateBeatmapButton, "loginOverlay");
             IDialogOverlay? dialogOverlay = getMemberValue<IDialogOverlay>(panelUpdateBeatmapButton, "dialogOverlay");
@@ -542,7 +522,7 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
 
             setMemberValue(getMember(panelUpdateBeatmapButton.GetType(), "updateConfirmed")!, panelUpdateBeatmapButton, false);
 
-            if (BeatmapAccelDownloadRuntime.Downloader.DownloadAsUpdate(beatmapSet, preferNoVideo?.Value == true))
+            if (BeatmapAccelDownloadRuntime.Downloader.DownloadAsUpdate(beatmapSet, preferNoVideo))
                 attachPanelUpdateProgress(panelUpdateBeatmapButton, beatmapSet);
         };
     }
@@ -592,7 +572,7 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
         if (automaticDownload is not IHasCurrentValue<bool> toggle || beatmap?.BeatmapSet == null || !toggle.Current.Value)
             return;
 
-        requestAutomaticDownload(screen, beatmap.BeatmapSet, beatmap, false);
+        requestAutomaticDownload(screen, beatmap.BeatmapSet, beatmap);
     }
 
     private bool ensureSoloSpectatorAutomaticDownloadBridge(SoloSpectatorScreen screen)
@@ -614,20 +594,6 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
         return true;
     }
 
-    private void handleDailyChallengeAutomaticDownload(DailyChallengeIntro intro)
-    {
-        if (osuConfig?.Get<bool>(OsuSetting.AutomaticallyDownloadMissingBeatmaps) != true)
-            return;
-
-        PlaylistItem? item = getFieldValue<PlaylistItem>(intro, "item");
-        IBeatmapSetInfo? beatmapSet = item?.Beatmap.BeatmapSet;
-
-        if (beatmapSet == null)
-            return;
-
-        requestAutomaticDownload(intro, beatmapSet, item!.Beatmap, osuConfig.Get<bool>(OsuSetting.PreferNoVideo));
-    }
-
     private void handleMatchmakingAutomaticDownload(ScreenMatchmaking screen)
     {
         MultiplayerClient? client = getMemberValue<MultiplayerClient>(screen, "client");
@@ -635,7 +601,7 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
         if (client?.Room?.CurrentPlaylistItem == null)
             return;
 
-        queueLookupDownload(screen, client.Room.CurrentPlaylistItem.BeatmapID, osuConfig?.Get<bool>(OsuSetting.PreferNoVideo) == true);
+        queueLookupDownload(screen, client.Room.CurrentPlaylistItem.BeatmapID);
     }
 
     private bool ensureMatchmakingAutomaticDownloadBridge(ScreenMatchmaking screen)
@@ -662,7 +628,7 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
         if (client?.Room?.CurrentPlaylistItem == null)
             return;
 
-        queueLookupDownload(tracker, client.Room.CurrentPlaylistItem.BeatmapID, osuConfig?.Get<bool>(OsuSetting.PreferNoVideo) == true);
+        queueLookupDownload(tracker, client.Room.CurrentPlaylistItem.BeatmapID);
     }
 
     private bool ensureRankedPlayAutomaticDownloadBridge(object tracker)
@@ -692,7 +658,7 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
         if (client?.Room?.CurrentPlaylistItem == null || client.LocalUser?.State != MultiplayerUserState.Spectating)
             return;
 
-        queueLookupDownload(button, client.Room.CurrentPlaylistItem.BeatmapID, false);
+        queueLookupDownload(button, client.Room.CurrentPlaylistItem.BeatmapID);
     }
 
     private bool ensureMultiplayerSpectateAutomaticDownloadBridge(MultiplayerSpectateButton button)
@@ -712,19 +678,6 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
             () => Scheduler.AddOnce(() => handleMultiplayerSpectateAutomaticDownload(button)));
 
         return true;
-    }
-
-    private void handleMissingBeatmapNotification(MissingBeatmapNotification notification)
-    {
-        bool? autoDownload = getMemberValue<Bindable<bool>>(notification, "autoDownloadConfig")?.Value;
-        APIBeatmapSet? beatmapSet = getFieldValue<APIBeatmapSet>(notification, "beatmapSetInfo");
-        bool preferNoVideo = getMemberValue<Bindable<bool>>(notification, "noVideoSetting")?.Value ?? false;
-
-        if (autoDownload != true || beatmapSet == null)
-            return;
-
-        // MissingBeatmapNotification has already established that the required beatmap hash is unavailable.
-        requestAutomaticDownload(notification, beatmapSet, null, preferNoVideo);
     }
 
     private void attachPanelUpdateProgress(PanelUpdateBeatmapButton panelUpdateBeatmapButton, BeatmapSetInfo beatmapSet)
@@ -757,9 +710,10 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
 
         bool noVideo = noVideoField?.GetValue(request) as bool? == true;
 
-        bool rerouted = request.Model is BeatmapSetInfo originalModel && originalModel.IsManaged
-            ? BeatmapAccelDownloadRuntime.Downloader.DownloadAsUpdate(originalModel, noVideo)
-            : BeatmapAccelDownloadRuntime.Downloader.Download(request.Model, noVideo);
+        // The confirmation dialog can pass a detached locally modified set to the native downloader.
+        bool rerouted = request.Model is BeatmapSetInfo localModel && (localModel.IsManaged || localModel.Status == BeatmapOnlineStatus.LocallyModified)
+            ? BeatmapAccelDownloadRuntime.Downloader.DownloadAsUpdate(localModel, noVideo)
+            : BeatmapAccelDownloadRuntime.Downloader.StartDownload(request.Model, noVideo);
 
         if (!rerouted && BeatmapAccelDownloadRuntime.Downloader.GetExistingDownload(request.Model) == null)
             return;
@@ -784,7 +738,7 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
         }
     }
 
-    private void queueLookupDownload(object owner, int beatmapId, bool preferNoVideo)
+    private void queueLookupDownload(object owner, int beatmapId)
     {
         if (beatmapLookupCache == null || beatmapManager == null || BeatmapAccelDownloadRuntime.Downloader == null)
             return;
@@ -802,19 +756,22 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
 
         beatmapLookupCache.GetBeatmapAsync(beatmapId, CancellationToken.None).ContinueWith(task => Schedule(() =>
         {
+            if (!automaticLookupAttempts.TryGetValue(owner, out int currentAttempt) || currentAttempt != beatmapId)
+                return;
+
             APIBeatmap? beatmap = task.GetResultSafely();
             APIBeatmapSet? beatmapSet = beatmap?.BeatmapSet;
 
-            if (beatmapSet == null)
+            if (beatmap == null || beatmapSet == null)
                 return;
 
-            requestAutomaticDownload(owner, beatmapSet, beatmap, preferNoVideo);
+            requestAutomaticDownload(owner, beatmapSet, beatmap);
         }));
     }
 
-    private void requestAutomaticDownload(object owner, IBeatmapSetInfo beatmapSet, IBeatmapInfo? availabilityBeatmap, bool preferNoVideo)
+    private void requestAutomaticDownload(object owner, IBeatmapSetInfo beatmapSet, IBeatmapInfo availabilityBeatmap)
     {
-        if (beatmapManager == null || BeatmapAccelDownloadRuntime.Downloader == null)
+        if (!shouldIntercept || beatmapManager == null || BeatmapAccelDownloadRuntime.Downloader == null)
             return;
 
         int beatmapSetId = beatmapSet.OnlineID;
@@ -822,20 +779,10 @@ public partial class GlobalBeatmapDownloadInterceptor : AbstractHandler
         if (automaticSetDownloadAttempts.TryGetValue(owner, out int previousAttempt) && previousAttempt == beatmapSetId)
             return;
 
-        if (availabilityBeatmap != null && beatmapManager.IsAvailableLocally(availabilityBeatmap))
-        {
-            automaticSetDownloadAttempts[owner] = beatmapSetId;
-            return;
-        }
+        automaticSetDownloadAttempts[owner] = beatmapSetId;
 
-        if (BeatmapAccelDownloadRuntime.Downloader.GetExistingDownload(new BeatmapSetInfo { OnlineID = beatmapSetId }) != null)
-        {
-            automaticSetDownloadAttempts[owner] = beatmapSetId;
-            return;
-        }
-
-        if (BeatmapAccelDownloadRuntime.Downloader.Download(beatmapSet, preferNoVideo))
-            automaticSetDownloadAttempts[owner] = beatmapSetId;
+        if (!beatmapManager.IsAvailableLocally(availabilityBeatmap))
+            BeatmapAccelDownloadRuntime.Downloader.Download(beatmapSet, preferNoVideo, isAutomaticDownload: true);
     }
 
     private void removeAutomaticDownloadState(object owner)
