@@ -88,7 +88,7 @@ public partial class BeatmapAccelSettingsSubsection : RulesetSettingsSubsection
             wrapWithSettingsPadding(new FormCheckBox
             {
                 Caption = "是否忽略代理",
-                HintText = "开启后，BeatmapAccel 将忽略系统代理并直接连接优选 IP；启用接管所有谱面下载后，有代理时也会生效。",
+                HintText = "开启后，测速和谱面加速下载都将绕过系统代理，直接连接对应的 IP。此时也可启用“接管所有谱面下载”。",
                 Current = ignoreProxy
             }),
             wrapWithSettingsPadding(proxyNote = new SettingsNote
@@ -120,10 +120,10 @@ public partial class BeatmapAccelSettingsSubsection : RulesetSettingsSubsection
 
     private void updateProxyNote()
     {
-        if (BeatmapAccelCompatibility.Current.HasSystemProxy && !ignoreProxy.Value)
+        if (!ignoreProxy.Value && BeatmapAccelCompatibility.Current.HasSystemProxy)
         {
             proxyNote.Current.Value = new SettingsNote.Data(
-                "检测到代理，接管所有谱面下载默认不生效，可开启忽略代理生效",
+                "检测到系统代理，已暂停测速和全局下载接管。开启“是否忽略代理”即可直连测速和接管下载。",
                 SettingsNote.Type.Informational);
         }
         else

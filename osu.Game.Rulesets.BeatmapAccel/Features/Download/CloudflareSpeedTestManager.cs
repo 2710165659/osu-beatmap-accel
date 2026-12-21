@@ -18,6 +18,7 @@ namespace osu.Game.Rulesets.BeatmapAccel.Features.Download;
 public static class CloudflareSpeedTestManager
 {
     private const string probe_host = "osu.ppy.sh";
+    private const string proxy_skip_message = "检测到系统代理，已跳过测速并保留当前 IP。请开启“是否忽略代理”后重新测速。";
     private const int ipv4_samples_per_range = 2;
     private const int ipv6_samples_per_range = 1;
     private const int http_probe_count = 8;
@@ -185,6 +186,9 @@ public static class CloudflareSpeedTestManager
     public static string GetLastSummary()
         => BeatmapAccelRulesetConfigManager.Instance?.GetLastSpeedTestSummary() ?? "尚未测速";
 
+    private static bool shouldSkipForProxy(BeatmapAccelRulesetConfigManager config)
+        => !config.GetIgnoreProxy() && runtime.HasSystemProxy;
+
     public static void BeginStartupSpeedTest()
     {
         if (Interlocked.Exchange(ref startupSwitchTriggered, 1) != 0)
@@ -219,12 +223,11 @@ public static class CloudflareSpeedTestManager
         if (Interlocked.Exchange(ref failureRecoveryTriggered, 1) != 0)
             return;
 
+        var config = BeatmapAccelRulesetConfigManager.Instance;
         string preferredIp;
 
         try
         {
-            var config = BeatmapAccelRulesetConfigManager.Instance;
-
             if (config == null || !config.GetAutoSwitchOnDownloadFailure())
             {
                 Interlocked.Exchange(ref failureRecoveryTriggered, 0);
@@ -245,6 +248,12 @@ public static class CloudflareSpeedTestManager
         {
             try
             {
+                if (shouldSkipForProxy(config))
+                {
+                    BeatmapAccelLogging.Log(proxy_skip_message);
+                    return;
+                }
+
                 int skipCount;
                 bool shouldForceSwitch;
 
@@ -347,6 +356,9 @@ public static class CloudflareSpeedTestManager
 
             if (config == null)
                 return new SpeedTestSelectionResult(false, string.Empty, "测速配置尚未初始化。");
+
+            if (shouldSkipForProxy(config))
+                return await finishAsync(config, notifications, trigger, new SpeedTestSelectionResult(false, string.Empty, proxy_skip_message)).ConfigureAwait(false);
 
             Stopwatch stopwatch = Stopwatch.StartNew();
             List<ProbeCandidate> candidates = buildCandidates(config.GetPreferredIp());

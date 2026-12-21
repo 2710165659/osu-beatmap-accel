@@ -14,23 +14,26 @@ internal sealed class WindowsBeatmapAccelPlatformRuntime : BeatmapAccelPlatformR
 {
     private static readonly System.Reflection.PropertyInfo? connectCallbackProperty = typeof(SocketsHttpHandler).GetProperty("ConnectCallback");
 
-    private static readonly Lazy<bool> hasSystemProxyLazy = new Lazy<bool>(() =>
-    {
-        try
-        {
-            // HttpClient.DefaultProxy resolves the system proxy (WinINET) exactly like osu-framework's WebRequest stack.
-            // When no proxy is configured it returns a proxy instance whose GetProxy() yields null for every URI.
-            return HttpClient.DefaultProxy?.GetProxy(new Uri("https://osu.ppy.sh/")) != null;
-        }
-        catch
-        {
-            return false;
-        }
-    });
+    private static readonly Uri proxyCheckUri = new("https://osu.ppy.sh/");
 
     public override string Name => "windows";
 
-    public override bool HasSystemProxy => hasSystemProxyLazy.Value;
+    public override bool HasSystemProxy
+    {
+        get
+        {
+            try
+            {
+                // Proxy settings can change between speed tests.
+                Uri? proxy = HttpClient.DefaultProxy.GetProxy(proxyCheckUri);
+                return proxy != null && proxy != proxyCheckUri;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
 
     public override long NextInt64(long minInclusive, long maxExclusive)
         => Random.Shared.NextInt64(minInclusive, maxExclusive);
@@ -40,10 +43,14 @@ internal sealed class WindowsBeatmapAccelPlatformRuntime : BeatmapAccelPlatformR
 
     public override async Task<PreferredIpHttpProbeResponse?> ProbePreferredIpHttpAsync(PreferredIpHttpProbeRequest request, CancellationToken cancellationToken)
     {
+        // The speed test checks proxy policy before starting. Only a pinned connection can measure this candidate.
+        if (connectCallbackProperty == null)
+            return null;
+
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(request.ConnectTimeout);
 
-        using var handler = createHandler(request.PreferredIp, allowAutoRedirect: false, DecompressionMethods.None, request.ConnectTimeout);
+        using var handler = createHandler(request.PreferredIp, allowAutoRedirect: false, DecompressionMethods.None, request.ConnectTimeout, ignoreProxy: true);
         using var client = CreateHttpClient(handler);
         using var httpRequest = new HttpRequestMessage(HttpMethod.Get, $"https://{request.Host}{normalizePath(request.PathAndQuery)}");
         SetRequestHeader(httpRequest, "User-Agent", request.UserAgent);
@@ -69,7 +76,8 @@ internal sealed class WindowsBeatmapAccelPlatformRuntime : BeatmapAccelPlatformR
 
     public override async Task DownloadFileAsync(PreferredIpFileDownloadRequest request, CancellationToken cancellationToken)
     {
-        using var handler = createHandler(request.PreferredIp, allowAutoRedirect: true, DecompressionMethods.None, request.ConnectTimeout);
+        bool ignoreProxy = BeatmapAccelRulesetConfigManager.Instance?.GetIgnoreProxy() == true;
+        using var handler = createHandler(request.PreferredIp, allowAutoRedirect: true, DecompressionMethods.None, request.ConnectTimeout, ignoreProxy);
         using var client = CreateHttpClient(handler);
         using var httpRequest = new HttpRequestMessage(HttpMethod.Get, request.RequestUri);
 
@@ -87,7 +95,7 @@ internal sealed class WindowsBeatmapAccelPlatformRuntime : BeatmapAccelPlatformR
         await CopyHttpContentToFileAsync(response.Content, request.DestinationPath, cancellationToken, request.Progress).ConfigureAwait(false);
     }
 
-    private SocketsHttpHandler createHandler(IPAddress? preferredIp, bool allowAutoRedirect, DecompressionMethods decompressionMethods, TimeSpan connectTimeout)
+    private SocketsHttpHandler createHandler(IPAddress? preferredIp, bool allowAutoRedirect, DecompressionMethods decompressionMethods, TimeSpan connectTimeout, bool ignoreProxy)
     {
         SocketsHttpHandler handler = CreatePreferredIpHttpHandler(new PreferredIpHttpHandlerOptions(
             preferredIp,
@@ -97,11 +105,10 @@ internal sealed class WindowsBeatmapAccelPlatformRuntime : BeatmapAccelPlatformR
             PooledConnectionLifetime: TimeSpan.Zero,
             PooledConnectionIdleTimeout: TimeSpan.Zero));
 
-        bool ignoreProxy = BeatmapAccelRulesetConfigManager.Instance?.GetIgnoreProxy() == true;
         handler.UseProxy = !ignoreProxy;
 
         // Keep the system proxy's connection path unless the user explicitly opts into direct connections.
-        if (preferredIp == null || connectCallbackProperty == null || (HasSystemProxy && !ignoreProxy))
+        if (preferredIp == null || connectCallbackProperty == null || (!ignoreProxy && HasSystemProxy))
             return handler;
 
         var callback = new Func<SocketsHttpConnectionContext, CancellationToken, ValueTask<Stream>>((context, cancellationToken) => connectPreferredIpAsync(preferredIp, context, cancellationToken));

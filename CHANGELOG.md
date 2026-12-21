@@ -2,6 +2,10 @@
 
 All notable changes to BeatmapAccel will be documented in this file.
 
+## [v1.1.3]
+
+- 修复挂代理时测速不忽略代理的问题
+
 ## [v1.1.2]
 
 - 适配 osu!lazer `2026.1204.0`（含 `tachyon`），修复下载器 API 变更导致插件启动时注入失败的问题。
